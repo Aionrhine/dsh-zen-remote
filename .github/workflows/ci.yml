@@ -54,3 +54,15 @@ jobs:
 
       - name: Run main test suite
         run: pnpm test
+
+      - name: Pack npm tarball
+        run: |
+          mkdir -p dist-pack
+          pnpm pack --pack-destination dist-pack
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-zen-remote-tgz
+          path: dist-pack/*.tgz
+          retention-days: 14

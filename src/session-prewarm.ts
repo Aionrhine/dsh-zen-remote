@@ -101,6 +101,7 @@ interface ServerPrewarmState {
   unsupportedClient: RelayClient | undefined
   oversizedCursorBySession: Map<string, number>
   failedSessions: Set<string>
+  coldQuotaFloorMs: number | undefined
 }
 
 function parseUpdatedAtMs(raw: unknown): number {
@@ -149,6 +150,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
         unsupportedClient: undefined,
         oversizedCursorBySession: new Map(),
         failedSessions: new Set(),
+        coldQuotaFloorMs: undefined,
       }
       servers.set(serverId, state)
     }
@@ -212,6 +214,8 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     for (const c of topCandidates) {
       if (isSessionActivelyFollowed?.(serverId, c.sessionId)) continue
       if (state.failedSessions.has(c.sessionId)) continue
+      if (c.lastSyncedSeq !== undefined) continue
+      if (state.coldQuotaFloorMs !== undefined && c.updatedAtMs <= state.coldQuotaFloorMs) continue
       const cached = cache.peekSnapshotMeta(serverId, c.sessionId)
       if (cached !== undefined) continue
       const oversizedCursor = state.oversizedCursorBySession.get(c.sessionId)
@@ -280,6 +284,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     const flight = { sessionId, abort }
     state.inFlight = flight
     let retryAfterDelay = false
+    let progressed = false
 
     try {
       const res = await target.client.fetchSessionSnapshot(
@@ -297,7 +302,11 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
       if (!res.ok) {
         if (res.reason === 'unsupported') {
           state.unsupportedClient = target.client
+          return
         }
+        state.failedSessions.add(sessionId)
+        onError?.(serverId, sessionId, res)
+        retryAfterDelay = true
         return
       }
 
@@ -306,20 +315,51 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
           isRecord(res.snapshot) && typeof res.snapshot.cursor === 'number'
             ? res.snapshot.cursor
             : (candidate.observedSeq ?? 0)
+        const cachedBefore = new Set<string>()
+        if (task.kind === 'cold') {
+          for (const entry of state.candidates.values()) {
+            if (entry.sessionId !== sessionId && cache.peekSnapshotMeta(serverId, entry.sessionId) !== undefined) {
+              cachedBefore.add(entry.sessionId)
+            }
+          }
+        }
         const admitted = cache.putSnapshot(serverId, sessionId, res.snapshot, 'prewarmed')
         if (!admitted) {
           state.oversizedCursorBySession.set(sessionId, Math.max(snapCursor, candidate.observedSeq ?? 0))
         } else {
           candidate.lastSyncedSeq = Math.max(snapCursor, candidate.observedSeq ?? -1)
+          if (task.kind === 'cold' && cachedBefore.size > 0) {
+            for (const prevId of cachedBefore) {
+              if (cache.peekSnapshotMeta(serverId, prevId) === undefined) {
+                state.coldQuotaFloorMs =
+                  state.coldQuotaFloorMs === undefined
+                    ? candidate.updatedAtMs
+                    : Math.max(state.coldQuotaFloorMs, candidate.updatedAtMs)
+                break
+              }
+            }
+          }
         }
         candidate.dirty = false
+        progressed = true
       } else if (res.mode === 'unchanged') {
+        const cachedNow = cache.peekSnapshotMeta(serverId, sessionId)
+        if (cachedNow === undefined) {
+          state.failedSessions.add(sessionId)
+          onError?.(
+            serverId,
+            sessionId,
+            new RelayError('bad-response', 'session-snapshot returned unchanged without a cached snapshot'),
+          )
+          retryAfterDelay = true
+          return
+        }
         if (res.projections !== undefined) {
           cache.updateProjections(serverId, sessionId, res.projections)
         }
-        const cachedNow = cache.peekSnapshotMeta(serverId, sessionId)
-        candidate.lastSyncedSeq = Math.max(candidate.observedSeq ?? -1, cachedNow?.cursor ?? -1)
+        candidate.lastSyncedSeq = Math.max(candidate.observedSeq ?? -1, cachedNow.cursor)
         candidate.dirty = false
+        progressed = true
       } else if (res.mode === 'delta') {
         const merged = cache.applyDelta(serverId, sessionId, {
           baseCursor: res.baseCursor,
@@ -332,13 +372,32 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
         if (merged === undefined) {
           if (cache.peekSnapshotMeta(serverId, sessionId) === undefined) {
             state.oversizedCursorBySession.set(sessionId, Math.max(res.cursor, candidate.observedSeq ?? 0))
+            progressed = true
+          } else if (task.knownCursor === undefined) {
+            state.failedSessions.add(sessionId)
+            onError?.(
+              serverId,
+              sessionId,
+              new RelayError('bad-response', 'session-snapshot returned inapplicable delta without knownCursor'),
+            )
+            retryAfterDelay = true
           } else {
             cache.markStale(serverId, sessionId)
+            retryAfterDelay = true
           }
         } else {
           candidate.lastSyncedSeq = Math.max(res.cursor, candidate.observedSeq ?? -1)
           candidate.dirty = false
+          progressed = true
         }
+      } else {
+        state.failedSessions.add(sessionId)
+        onError?.(
+          serverId,
+          sessionId,
+          new RelayError('bad-response', `session-snapshot returned unexpected mode: ${String((res as { mode?: unknown }).mode)}`),
+        )
+        retryAfterDelay = true
       }
     } catch (error) {
       if (abort.signal.aborted || (error instanceof RelayError && error.code === 'aborted')) {
@@ -348,6 +407,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
       if (error instanceof RelayError && (error.code === 'not-shared' || error.code === 'unshared')) {
         cache.deleteSessionFamily(serverId, sessionId)
         state.candidates.delete(sessionId)
+        progressed = true
         return
       }
       if (error instanceof RelayError && error.code === 'too-many-snapshots') {
@@ -356,10 +416,11 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
       }
       state.failedSessions.add(sessionId)
       onError?.(serverId, sessionId, error)
+      retryAfterDelay = true
     } finally {
       if (state.inFlight === flight) state.inFlight = undefined
       if (!disposed && servers.get(serverId) === state && !state.paused && !isForegroundBusy(serverId)) {
-        if (retryAfterDelay) {
+        if (retryAfterDelay || !progressed) {
           armIdleResume(serverId, state)
         } else {
           scheduleServer(serverId)
@@ -595,6 +656,19 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     state.paused = false
     state.unsupportedClient = undefined
     state.failedSessions.clear()
+    let hasAnyCached = false
+    for (const candidate of state.candidates.values()) {
+      if (cache.peekSnapshotMeta(serverId, candidate.sessionId) !== undefined) {
+        hasAnyCached = true
+        break
+      }
+    }
+    if (!hasAnyCached) {
+      state.coldQuotaFloorMs = undefined
+      for (const candidate of state.candidates.values()) {
+        candidate.lastSyncedSeq = undefined
+      }
+    }
     scheduleServer(serverId)
   }
 

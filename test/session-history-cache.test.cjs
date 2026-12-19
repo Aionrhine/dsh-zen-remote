@@ -697,3 +697,279 @@ test('empty session cursor -1 advances to 0, invalid snapshots are rejected, and
   assert.equal(cache.getSnapshot('srv-1', 'grow-1'), undefined, 'stale same-session entry must be removed on oversized refresh')
   assert.ok(cache.getSnapshot('srv-1', 'warm-keep'), 'unrelated warm session must survive')
 })
+
+test('T5 prewarm regression: LRU quota eviction across Top N sessions does not thrash full snapshots', async () => {
+  const clock = fakeClock()
+  const sampleSnap = makeSnapshot(10, [makeRecord(10, 'message', { text: 'x'.repeat(200) })])
+  const oneSize = estimateValueBytes(sampleSnap)
+  const cache = createSessionHistoryCache({
+    clock,
+    maxSnapshotBytes: oneSize + 512,
+    maxBytesPerServer: Math.floor(oneSize * 2.5),
+    maxTotalBytes: oneSize * 10,
+  })
+  const calls = []
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      calls.push(req.address.sessionId)
+      return {
+        ok: true,
+        mode: 'full',
+        snapshot: makeSnapshot(10, [makeRecord(10, 'message', { text: 'x'.repeat(200) })], { id: req.address.sessionId }),
+      }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+  })
+
+  const items = Array.from({ length: 6 }, (_, i) => ({
+    sessionId: `s-${i + 1}`,
+    updatedAt: 1000 + i * 100,
+    running: false,
+  }))
+  scheduler.noteSessionList('srv-1', { items })
+  for (let i = 0; i < 40; i += 1) await Promise.resolve()
+
+  // Stops cold prewarm as soon as quota eviction is detected (s-6, s-5 fit; s-4 triggers eviction -> stops before s-3..s-1)
+  assert.deepEqual(calls, ['s-6', 's-5', 's-4'], 'stops cold prewarm once server byte quota starts evicting')
+  assert.equal(cache.stats().prewarmedCount, 2, 'only entries fitting maxBytesPerServer remain cached')
+  assert.ok(cache.peekSnapshotMeta('srv-1', 's-5'), 'newer session remains cached instead of being flushed by oldest')
+  assert.ok(cache.peekSnapshotMeta('srv-1', 's-4'))
+
+  // Brief reconnect while cache is intact must NOT re-download evicted sessions
+  scheduler.onServerOffline('srv-1')
+  scheduler.onServerOnline('srv-1')
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+  assert.deepEqual(calls, ['s-6', 's-5', 's-4'], 'short reconnect does not re-fetch quota-evicted sessions')
+
+  // A brand-new session newer than the quota floor IS still eligible for cold prewarm
+  scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-7', updatedAt: 2000, running: false }] })
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+  assert.deepEqual(calls, ['s-6', 's-5', 's-4', 's-7'])
+  assert.ok(cache.peekSnapshotMeta('srv-1', 's-7'))
+
+  clock.advance(5000)
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+  assert.equal(calls.length, 4, 'no new requests fire while idle after quota eviction')
+  assert.equal(clock.pendingCount(), 0)
+  scheduler.dispose()
+})
+
+test('T5 prewarm regression: unknown response mode fails session once and stops without 300ms loop', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  const calls = []
+  const errors = []
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      calls.push(req.address.sessionId)
+      return { ok: true, mode: 'mystery-mode' }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    idleDelayMs: 300,
+    onError: (sid, sessId, err) => errors.push({ sid, sessId, err }),
+  })
+
+  scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-mystery', updatedAt: 1000, running: false }] })
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  clock.advance(3000)
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+
+  assert.deepEqual(calls, ['s-mystery'])
+  assert.equal(errors.length, 1)
+  assert.equal(clock.pendingCount(), 0)
+  scheduler.dispose()
+})
+
+test('T5 prewarm regression: cold unchanged without local cache fails session once and stops', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  const calls = []
+  const errors = []
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      calls.push(req.address.sessionId)
+      return { ok: true, mode: 'unchanged', cursor: 5 }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    onError: (sid, sessId, err) => errors.push({ sid, sessId, err }),
+  })
+
+  scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-unchanged', updatedAt: 1000, running: false }] })
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+  clock.advance(2000)
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+
+  assert.deepEqual(calls, ['s-unchanged'])
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0].sessId, 's-unchanged')
+  assert.equal(cache.peekSnapshotMeta('srv-1', 's-unchanged'), undefined)
+  scheduler.dispose()
+})
+
+test('T5 prewarm regression: non-unsupported !ok response marks failed and backs off without zero-delay loop', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  const calls = []
+  const errors = []
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      calls.push(req.address.sessionId)
+      return { ok: false, reason: 'bad-status' }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    idleDelayMs: 300,
+    onError: (sid, sessId, err) => errors.push({ sid, sessId, err }),
+  })
+
+  scheduler.noteSessionList('srv-1', {
+    items: [
+      { sessionId: 's-fail-1', updatedAt: 2000, running: false },
+      { sessionId: 's-fail-2', updatedAt: 1000, running: false },
+    ],
+  })
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.deepEqual(calls, ['s-fail-1'], 'must back off after !ok instead of zero-delay microtask retry')
+  assert.equal(errors.length, 1)
+
+  clock.advance(300)
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.deepEqual(calls, ['s-fail-1', 's-fail-2'])
+  assert.equal(errors.length, 2)
+
+  clock.advance(2000)
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.equal(calls.length, 2, 'failed sessions are not retried in a loop')
+  scheduler.dispose()
+})
+
+test('T5 prewarm regression: delta apply failure marks stale, backs off, and upgrades cleanly to full', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  const calls = []
+  let phase = 'seed'
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      calls.push({ sessionId: req.address.sessionId, knownCursor: req.knownCursor })
+      if (phase === 'seed') {
+        return { ok: true, mode: 'full', snapshot: makeSnapshot(10, [makeRecord(10)], { id: req.address.sessionId }) }
+      }
+      if (phase === 'bad-delta') {
+        return {
+          ok: true,
+          mode: 'delta',
+          baseCursor: 10,
+          cursor: 15,
+          records: [makeRecord(15)], // gap from 10 -> 15 triggers applyDelta failure
+          hasMore: false,
+        }
+      }
+      return { ok: true, mode: 'full', snapshot: makeSnapshot(15, [makeRecord(15)], { id: req.address.sessionId }) }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    idleDelayMs: 300,
+  })
+
+  scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-1', updatedAt: 1000, running: false }] })
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.equal(calls.length, 1)
+  assert.equal(cache.peekSnapshotMeta('srv-1', 's-1').cursor, 10)
+
+  phase = 'bad-delta'
+  scheduler.noteControlFrame('srv-1', { type: 'projection', sessionId: 's-1', seq: 15 })
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].knownCursor, 10)
+  assert.equal(cache.peekSnapshotMeta('srv-1', 's-1').stale, true, 'failed delta marks entry stale')
+
+  // Must wait idleDelayMs before upgrading to full (no zero-delay retry loop)
+  clock.advance(299)
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.equal(calls.length, 2)
+
+  phase = 'full-recovery'
+  clock.advance(1)
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.equal(calls.length, 3)
+  assert.equal(calls[2].knownCursor, undefined, 'stale refresh omits knownCursor to pull full snapshot')
+  assert.equal(cache.peekSnapshotMeta('srv-1', 's-1').stale, false)
+  assert.equal(cache.peekSnapshotMeta('srv-1', 's-1').cursor, 15)
+
+  clock.advance(2000)
+  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  assert.equal(calls.length, 3, 'idle after recovery sends no further requests')
+  scheduler.dispose()
+})
+
+test('T5 prewarm regression: normal full snapshots fetch each session once and stop when idle', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  const calls = []
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      calls.push(req.address.sessionId)
+      return {
+        ok: true,
+        mode: 'full',
+        snapshot: makeSnapshot(3, [makeRecord(3)], { id: req.address.sessionId }),
+      }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+  })
+
+  scheduler.noteSessionList('srv-1', {
+    items: [
+      { sessionId: 'a', updatedAt: 3000, running: false },
+      { sessionId: 'b', updatedAt: 2000, running: false },
+      { sessionId: 'c', updatedAt: 1000, running: false },
+    ],
+  })
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+  assert.deepEqual(calls, ['a', 'b', 'c'])
+  clock.advance(5000)
+  for (let i = 0; i < 20; i += 1) await Promise.resolve()
+  assert.deepEqual(calls, ['a', 'b', 'c'])
+  assert.equal(clock.pendingCount(), 0)
+  scheduler.dispose()
+})
